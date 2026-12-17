@@ -18,8 +18,8 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import geopoz_client
 import parcel_analyzer
 
-APP_VERSION = 'v1.6.5'
-APP_UPDATE_DATE = '2026-07-05'
+APP_VERSION = 'v1.6.6'
+APP_UPDATE_DATE = '2026-12-17'
 
 app = Flask(__name__, static_folder='.')
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
@@ -62,6 +62,9 @@ _buffer: deque = deque(maxlen=_BUFFER_MAX)
 _buffer_lock = threading.Lock()
 _last_flush_mono = time.monotonic()
 _last_flush_result = None
+_last_flush_ok = True
+
+_SMTP_HOST, _SMTP_PORT = 'smtp.gmail.com', 587
 
 
 def _mask_ip(ip):
@@ -100,13 +103,51 @@ def _email_configured():
     return all([_EMAIL_FROM, _EMAIL_PASS, _EMAIL_TO])
 
 
+def _smtp_open():
+    """Returns a connected, TLS-upgraded, logged-in SMTP session."""
+    s = smtplib.SMTP(_SMTP_HOST, _SMTP_PORT, timeout=10)
+    try:
+        s.starttls()
+        s.login(_EMAIL_FROM, _EMAIL_PASS)
+    except Exception:
+        s.close()
+        raise
+    return s
+
+
+def _describe_smtp_error(e):
+    err = f'{type(e).__name__}: {e}'
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        # Gmail revokes every app password when the Google account password
+        # changes — the most likely cause of a login that used to work.
+        err += (' — Gmail rejected LOG_EMAIL_PASSWORD; if the Google account'
+                ' password changed, create a new app password and'
+                ' `fly secrets set LOG_EMAIL_PASSWORD=...`')
+    return err
+
+
+def _check_smtp_login():
+    """Logs in to SMTP and disconnects without sending anything. Returns
+    None on success or an error string."""
+    if not _email_configured():
+        return 'email not configured (missing: %s)' % ', '.join(_missing_email_vars)
+    try:
+        with _smtp_open():
+            pass
+        return None
+    except Exception as e:
+        err = _describe_smtp_error(e)
+        _analytics.error('SMTP login check failed: %s', err)
+        return err
+
+
 def _flush_events(reason):
     """Drains the in-memory event buffer into a single SMTP digest message.
     Returns (sent_count, error_string_or_None). On send failure the drained
     events are put back at the front of the buffer so the next flush retries
     them. Called periodically from the flush thread, manually via
     POST /api/log_status, and one last time at process exit (atexit)."""
-    global _last_flush_mono, _last_flush_result
+    global _last_flush_mono, _last_flush_result, _last_flush_ok
     _last_flush_mono = time.monotonic()
     if not _email_configured():
         return 0, 'email not configured'
@@ -130,19 +171,19 @@ def _flush_events(reason):
     msg['To'] = _EMAIL_TO
     ts = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
     try:
-        with smtplib.SMTP('smtp.gmail.com', 587, timeout=10) as s:
-            s.starttls()
-            s.login(_EMAIL_FROM, _EMAIL_PASS)
+        with _smtp_open() as s:
             s.sendmail(_EMAIL_FROM, _EMAIL_TO, msg.as_string())
         _analytics.info('flushed %d events via email (%s)', len(events), reason)
         _last_flush_result = {'ts': ts, 'reason': reason, 'sent': len(events), 'error': None}
+        _last_flush_ok = True
         return len(events), None
     except Exception as e:
         with _buffer_lock:
             _buffer.extendleft(reversed(events))
-        err = f'{type(e).__name__}: {e}'
-        _analytics.warning('flush email failed (%s): %s', reason, err)
+        err = _describe_smtp_error(e)
+        _analytics.error('flush email failed (%s): %s', reason, err)
         _last_flush_result = {'ts': ts, 'reason': reason, 'sent': 0, 'error': err}
+        _last_flush_ok = False
         return 0, err
 
 
@@ -153,14 +194,17 @@ def _flush_at_exit():
 def _periodic_flush_loop():
     """Flushes the buffer at most every _FLUSH_INTERVAL_SEC while events are
     pending, or immediately when the buffer nears capacity — so the digest no
-    longer depends on the machine shutting down gracefully."""
+    longer depends on the machine shutting down gracefully. After a failed
+    send the size trigger is ignored, so a broken login is retried once per
+    interval rather than every 30 s."""
     while True:
         time.sleep(30)
         with _buffer_lock:
             size = len(_buffer)
         if size == 0:
             continue
-        if size >= _FLUSH_SIZE_TRIGGER or time.monotonic() - _last_flush_mono >= _FLUSH_INTERVAL_SEC:
+        size_due = size >= _FLUSH_SIZE_TRIGGER and _last_flush_ok
+        if size_due or time.monotonic() - _last_flush_mono >= _FLUSH_INTERVAL_SEC:
             _flush_events('periodic')
 
 
@@ -269,10 +313,16 @@ def log_status():
     LOG_STATUS_TOKEN env var to be set and matched (X-Log-Token header or
     ?token=). GET reports config/buffer/last-flush state; POST forces a flush
     (injecting a synthetic test event when the buffer is empty) so delivery
-    can be verified end-to-end without waiting for traffic or spindown."""
+    can be verified end-to-end without waiting for traffic or spindown.
+    POST ?check=login only logs in to SMTP and sends nothing — used by the
+    daily email-health GitHub workflow; answers 502 when the login fails."""
     token = request.headers.get('X-Log-Token', '') or (request.args.get('token') or '')
     if not _STATUS_TOKEN or not hmac.compare_digest(token, _STATUS_TOKEN):
         return jsonify({'error': 'not found'}), 404
+    if request.method == 'POST' and request.args.get('check') == 'login':
+        err = _check_smtp_login()
+        return jsonify({'smtp_login': 'ok' if err is None else 'failed', 'error': err}), \
+            200 if err is None else 502
     if request.method == 'POST':
         with _buffer_lock:
             if not _buffer:

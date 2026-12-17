@@ -1,0 +1,44 @@
+name: Email digest health check
+
+# Daily check that the app can still log in to Gmail SMTP. The app cannot
+# warn about a broken Gmail login by email (that is the thing that broke),
+# so a failure here fails this workflow and GitHub notifies you instead.
+#
+# Needs the repository secret LOG_STATUS_TOKEN, equal to the Fly secret of
+# the same name. Sends no email; it only logs in and disconnects.
+
+on:
+  schedule:
+    - cron: '17 7 * * *'   # daily, 07:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smtp-login:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Gmail SMTP login on the live app
+        env:
+          LOG_STATUS_TOKEN: ${{ secrets.LOG_STATUS_TOKEN }}
+        run: |
+          if [ -z "$LOG_STATUS_TOKEN" ]; then
+            echo "::error::Repository secret LOG_STATUS_TOKEN is not set (it must match the Fly secret of the same name)."
+            exit 1
+          fi
+          # Retries cover a cold start of the Fly machine (min_machines_running = 0).
+          code=000
+          for attempt in 1 2 3; do
+            code=$(curl -sS -m 60 -o body.json -w '%{http_code}' -X POST \
+              -H "X-Log-Token: $LOG_STATUS_TOKEN" \
+              'https://czyja-dzialka.fly.dev/api/log_status?check=login') || code=000
+            [ "$code" = 200 ] || [ "$code" = 502 ] || [ "$code" = 404 ] && break
+            sleep 20
+          done
+          cat body.json 2>/dev/null; echo
+          case "$code" in
+            200) echo "Gmail SMTP login OK." ;;
+            502) echo "::error::Gmail rejected the app's SMTP login — digest emails are NOT being sent. If the Google password changed, create a new app password and run: fly secrets set LOG_EMAIL_PASSWORD=... -a czyja-dzialka"; exit 1 ;;
+            404) echo "::error::Token rejected: the Fly secret LOG_STATUS_TOKEN is unset or differs from this repository secret."; exit 1 ;;
+            *)   echo "::error::App did not answer (HTTP $code)."; exit 1 ;;
+          esac

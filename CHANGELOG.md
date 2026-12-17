@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.6 — 2026-12-17
+
+### Fixed
+- **Digest emails stopped silently on 2026-11-11.** Changing the Google account password revoked the Gmail app password in `LOG_EMAIL_PASSWORD`, so every SMTP login failed. The app kept serving visitors normally, but each failure was only a WARNING in Fly logs and the queued events were lost at machine spindown, so nothing told the owner. Remedy is operational (new app password → `fly secrets set LOG_EMAIL_PASSWORD=…`); this release makes the failure visible.
+- After a failed send, the 800-event size trigger no longer retries every 30 s; a broken login is retried once per flush interval.
+
+### Added
+- `POST /api/log_status?check=login` (token-gated) — logs in to Gmail SMTP and disconnects without sending; 200 on success, 502 with the error otherwise.
+- `.github/workflows/email-health.yml` — daily (07:17 UTC, also runnable by hand) call to that check. A broken login, a token mismatch or an unreachable app fails the workflow, and GitHub notifies by email through a channel independent of Gmail SMTP. Needs repository secret `LOG_STATUS_TOKEN` matching the Fly secret.
+
+### Changed
+- SMTP failures are logged at ERROR; authentication failures carry a hint naming the likely cause (revoked app password) and the fix.
+
+---
 ## v1.6.5 — 2026-07-05
 
 ### Fixed

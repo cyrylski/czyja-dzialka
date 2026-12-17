@@ -272,3 +272,18 @@ Chronological record of significant architectural, product, and infrastructure d
 - Only fixing `fly.toml` (SIGTERM + 30 s): necessary but not sufficient — still loses the buffer on crash/OOM and still silent when misconfigured.
 
 **Operational note:** if no email arrives after deploy, `flyctl logs` now shows either `email digest armed -> …` or `email digest DISABLED — missing env vars: …` at boot; `fly secrets list` should show `LOG_EMAIL_FROM`, `LOG_EMAIL_PASSWORD` (a Gmail **app password** — regular passwords are rejected by Gmail SMTP), `LOG_EMAIL_TO`, and optionally `LOG_STATUS_TOKEN`. `POST /api/log_status` with the token returns the exact SMTP error if sending fails.
+
+## 2026-12-17 — Daily SMTP health check from GitHub Actions (v1.6.6)
+
+**Decision:** Add a token-gated `POST /api/log_status?check=login` that only logs in to Gmail SMTP, and a scheduled GitHub workflow that calls it daily and fails when the login fails.
+
+**Problem:** Digests stopped on 2026-11-11 with no signal. A Google password change revoked the app password; the app logged a WARNING to Fly and lost the in-memory events at spindown. v1.6.4's diagnostics only help when someone thinks to look.
+
+**Rationale:** The alert cannot travel over the channel that broke. A failed GitHub workflow emails the owner through GitHub's own notifications, needs no new infrastructure or third-party webhook, and the login-only check sends no mail, so there is no daily noise. Once a day is plenty for an analytics digest.
+
+**Alternatives considered:**
+- Alert email from the app: impossible when the Gmail login itself is what fails.
+- Daily heartbeat digest (notice when it stops): relies on the owner noticing an absence — exactly what failed here.
+- Third-party push (ntfy, Slack webhook): extra dependency and secret for little gain over GitHub notifications.
+
+**Operational note:** GitHub pauses scheduled workflows in public repositories after 60 days without repository activity; re-enable it from the Actions tab if that happens. Scheduled-run failure notifications go to the user who last changed the workflow's `cron` line.
